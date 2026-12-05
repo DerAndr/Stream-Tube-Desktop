@@ -1,13 +1,16 @@
 //! A single, user-initiated connection from our Safari extension.
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use block2::RcBlock;
 use objc2::{msg_send, runtime::AnyClass};
-use objc2_foundation::{NSBundle, NSDictionary, NSString};
+use objc2_foundation::{NSBundle, NSDictionary, NSError, NSNumber, NSString};
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::{
+    ffi::CString,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -20,6 +23,53 @@ const PURPOSE: &str = "history-and-reactions";
 
 #[link(name = "SafariServices", kind = "framework")]
 unsafe extern "C" {}
+
+fn handoff_diagnostics_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        NSBundle::mainBundle()
+            .objectForInfoDictionaryKey(&NSString::from_str("StreamTubeSafariHandoffDiagnostics"))
+            .and_then(|value| value.downcast::<NSNumber>().ok())
+            .is_some_and(|value| value.boolValue())
+    })
+}
+
+fn trace_handoff(stage: &'static str) {
+    if handoff_diagnostics_enabled() {
+        log_handoff(stage);
+    }
+}
+
+fn log_handoff(event: &str) {
+    let Ok(message) = CString::new(event) else { return };
+    // SAFETY: The constant format consumes one valid NUL-terminated C string.
+    unsafe {
+        libc::syslog(libc::LOG_NOTICE, c"StreamTube Safari handoff: %s".as_ptr(), message.as_ptr());
+    }
+}
+
+#[derive(PartialEq)]
+enum DispatchResult {
+    Accepted,
+    Rejected { domain: &'static str, code: isize },
+}
+
+fn dispatch_result(error: Option<&NSError>) -> DispatchResult {
+    let Some(error) = error else {
+        return DispatchResult::Accepted;
+    };
+    let domain = match error.domain().to_string().as_str() {
+        "SFSafariErrorDomain" => "SFSafariErrorDomain",
+        "SFSafariExtensionErrorDomain" => "SFSafariExtensionErrorDomain",
+        "SFErrorDomain" => "SFErrorDomain",
+        "WKErrorDomain" => "WKErrorDomain",
+        "NSCocoaErrorDomain" => "NSCocoaErrorDomain",
+        "NSOSStatusErrorDomain" => "NSOSStatusErrorDomain",
+        "NSPOSIXErrorDomain" => "NSPOSIXErrorDomain",
+        _ => "other",
+    };
+    DispatchResult::Rejected { domain, code: error.code() }
+}
 
 fn extension_identifier() -> Option<&'static str> {
     static IDENTIFIER: OnceLock<Option<String>> = OnceLock::new();
@@ -59,15 +109,18 @@ fn profile_name_for_extension(identifier: &str) -> String {
 pub struct Request {
     token: String,
     port: u16,
+    last_dispatch: Option<Arc<Mutex<Option<DispatchResult>>>>,
 }
 
 impl Request {
     /// Called on the main thread while the in-app connection dialog is open.
     pub fn notify_extension(&self) {
         let Some(identifier) = extension_identifier() else {
+            trace_handoff("app-extension-missing");
             return;
         };
         let Some(application) = AnyClass::get(c"SFSafariApplication") else {
+            trace_handoff("app-safari-services-unavailable");
             return;
         };
         let name = NSString::from_str("watch-history-request");
@@ -79,14 +132,33 @@ impl Request {
         let port = NSString::from_str(&self.port.to_string());
         let purpose = NSString::from_str(PURPOSE);
         let payload = NSDictionary::from_slices(&[&*token_key, &*port_key, &*purpose_key], &[&*token, &*port, &*purpose]);
-        // SAFETY: These objects and the optional nil completion match the SafariServices API.
+        let completion = self.last_dispatch.as_ref().map(|last| {
+            let last = Arc::clone(last);
+            RcBlock::new(move |error: *mut NSError| {
+                // SAFETY: SafariServices passes a nullable NSError for the duration of the callback.
+                let result = dispatch_result(unsafe { error.as_ref() });
+                let mut last = last.lock();
+                if last.as_ref() == Some(&result) {
+                    return;
+                }
+                match result {
+                    DispatchResult::Accepted => log_handoff("app-dispatch-accepted"),
+                    DispatchResult::Rejected { domain, code } => {
+                        log_handoff(&format!("app-dispatch-rejected domain={domain} code={code}"));
+                    }
+                }
+                *last = Some(result);
+            })
+        });
+        let callback = completion.as_ref().map_or(std::ptr::null_mut(), RcBlock::as_ptr);
+        // SAFETY: The objects and nullable block match SafariServices' dispatch method.
         unsafe {
             let _: () = msg_send![
                 application,
                 dispatchMessageWithName: &*name,
                 toExtensionWithIdentifier: &*identifier,
                 userInfo: &*payload,
-                completionHandler: std::ptr::null::<std::ffi::c_void>()
+                completionHandler: callback
             ];
         }
     }
@@ -103,9 +175,14 @@ impl Pending {
         listener.set_nonblocking(true)?;
         let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
         let port = listener.local_addr()?.port();
+        trace_handoff("app-listener-ready");
         Ok(Self {
             listener,
-            request: Request { token, port },
+            request: Request {
+                token,
+                port,
+                last_dispatch: handoff_diagnostics_enabled().then(|| Arc::new(Mutex::new(None))),
+            },
         })
     }
 
@@ -130,21 +207,39 @@ impl Pending {
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
                     let Some(cookies) = read_session(&stream, &self.request) else {
+                        trace_handoff("app-loopback-packet-rejected");
                         continue;
                     };
                     if cancel.load(Ordering::Acquire) {
                         break;
                     }
-                    let _ = stream.write_all(&[1]);
+                    trace_handoff(if stream.write_all(&[1]).is_ok() {
+                        "app-loopback-acknowledged"
+                    } else {
+                        "app-loopback-acknowledgement-failed"
+                    });
                     drop(self.listener);
-                    return super::web::connect_safari(&cookies, cancel);
+                    trace_handoff("app-youtube-verification-started");
+                    let result = super::web::connect_safari(&cookies, cancel);
+                    trace_handoff(if result.is_ok() {
+                        "app-youtube-connected"
+                    } else if cancel.load(Ordering::Acquire) {
+                        "app-attempt-cancelled"
+                    } else {
+                        "app-youtube-verification-failed"
+                    });
+                    return result;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(80));
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    trace_handoff("app-loopback-listener-failed");
+                    return Err(error.into());
+                }
             }
         }
+        trace_handoff(if cancel.load(Ordering::Acquire) { "app-attempt-cancelled" } else { "app-attempt-timed-out" });
         bail!(
             "Safari connection ended. Open the extension on a signed-in YouTube tab and try again."
         )
@@ -191,6 +286,25 @@ fn read_session(stream: &TcpStream, request: &Request) -> Option<Vec<Value>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn safari_dispatch_diagnostics_allowlist_the_error_domain() {
+        let known = NSString::from_str("NSCocoaErrorDomain");
+        let unknown = NSString::from_str("synthetic-private-domain");
+        // SAFETY: Both domains are NSStrings and neither error has a user-info dictionary.
+        let known = unsafe { NSError::errorWithDomain_code_userInfo(&known, 7, None) };
+        let unknown = unsafe { NSError::errorWithDomain_code_userInfo(&unknown, 11, None) };
+
+        assert!(matches!(dispatch_result(None), DispatchResult::Accepted));
+        assert!(matches!(
+            dispatch_result(Some(&known)),
+            DispatchResult::Rejected { domain: "NSCocoaErrorDomain", code: 7 }
+        ));
+        assert!(matches!(
+            dispatch_result(Some(&unknown)),
+            DispatchResult::Rejected { domain: "other", code: 11 }
+        ));
+    }
 
     #[test]
     fn test_extension_identifiers_select_separate_profiles() {

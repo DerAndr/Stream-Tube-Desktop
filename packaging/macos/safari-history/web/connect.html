@@ -6,12 +6,15 @@
   <style>
     body { color-scheme: light dark; min-width: 270px; font: menu; padding: 12px; }
     button { font: inherit; }
+    #handoff-diagnostics { overflow-wrap: anywhere; }
   </style>
+  <script src="diagnostics.js" defer></script>
   <script src="connect.js" defer></script>
 </head>
 <body>
   <p>Share your YouTube session with Stream Tube for watch history and comment reactions until you quit the app or disconnect.</p>
   <button type="button" id="connect">Connect YouTube</button>
   <p id="status" role="status">Allow this extension on YouTube and sign in in this tab.</p>
+  <p id="handoff-diagnostics" hidden></p>
 </body>
 </html>

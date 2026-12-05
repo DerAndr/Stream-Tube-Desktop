@@ -6,11 +6,12 @@ const vm = require("node:vm");
 
 const popup = fs.readFileSync(path.join(__dirname, "web/connect.js"), "utf8");
 const background = fs.readFileSync(path.join(__dirname, "web/background.js"), "utf8");
+const diagnosticScript = fs.readFileSync(path.join(__dirname, "web/diagnostics.js"), "utf8");
 const token = "a".repeat(43);
 
 async function run({
     granted = true, url = "https://www.youtube.com/", cookies = [], challenge = true,
-    purpose = "history-and-reactions",
+    purpose = "history-and-reactions", diagnosticsEnabled = false, portFailure, nativeFailure,
     stores = [{ id: "another-profile", tabIds: [3] }, { id: "test-profile", tabIds: [5] }],
 } = {}) {
     let queried;
@@ -20,8 +21,11 @@ async function run({
     let connect;
     const button = { addEventListener: (_, listener) => { connect = listener; } };
     const status = { textContent: "" };
+    const diagnostics = { hidden: true, textContent: "" };
     const context = {
-        document: { getElementById: (id) => id === "connect" ? button : status },
+        document: { getElementById: (id) => ({
+            connect: button, status, "handoff-diagnostics": diagnostics,
+        })[id] },
         setTimeout: (fn) => setTimeout(fn, 10),
         clearTimeout,
         browser: {
@@ -41,10 +45,15 @@ async function run({
                 sendMessage: (payload) => receiveRequest(payload),
                 connectNative: () => {
                     nativeConnections++;
+                    if (portFailure === "open") throw new Error("private profile details");
+                    let disconnected;
                     return {
                         disconnect() {},
-                        postMessage() {},
-                        onDisconnect: { addListener() {} },
+                        postMessage() {
+                            if (portFailure === "post") throw new Error("private profile details");
+                            if (portFailure === "disconnect") disconnected();
+                        },
+                        onDisconnect: { addListener(listener) { disconnected = listener; } },
                         onMessage: {
                             addListener(listener) {
                                 if (challenge) {
@@ -54,14 +63,21 @@ async function run({
                         },
                     };
                 },
-                sendNativeMessage: async (_, payload) => { message = payload; return { received: true }; },
+                sendNativeMessage: async (_, payload) => {
+                    message = payload;
+                    if (nativeFailure) throw new Error("private session details");
+                    return { received: true };
+                },
             },
         },
     };
     vm.runInNewContext(background, context);
+    vm.runInNewContext(diagnosticsEnabled
+        ? diagnosticScript.replace("const safariHandoffDiagnostics = false;", "const safariHandoffDiagnostics = true;")
+        : diagnosticScript, context);
     vm.runInNewContext(popup, context);
     await connect();
-    return { status: status.textContent, queried, message, nativeConnections };
+    return { status: status.textContent, queried, message, nativeConnections, diagnostics };
 }
 
 const signedIn = [
@@ -112,5 +128,31 @@ test("the shared connection does not send the session to an older prototype", as
         const result = await run({ cookies: signedIn, purpose });
         assert.equal(result.message, undefined);
         assert.match(result.status, /matching Stream Tube build/);
+    }
+});
+
+test("Safari diagnostics are opt-in and distinguish a dropped port from a missing challenge", async () => {
+    const disabled = await run({ cookies: signedIn });
+    assert.deepEqual(disabled.diagnostics, { hidden: true, textContent: "" });
+
+    for (const [portFailure, expected] of [
+        ["open", "native-port-open-failed"],
+        ["post", "native-port-post-failed"],
+        ["disconnect", "native-port-disconnected"],
+        [undefined, "challenge-timed-out"],
+    ]) {
+        const result = await run({ cookies: signedIn, challenge: false, portFailure, diagnosticsEnabled: true });
+        assert.equal(result.diagnostics.hidden, false);
+        assert.equal(result.diagnostics.textContent, "background-request-started → " + expected);
+        assert.equal(result.message, undefined);
+    }
+});
+
+test("Safari diagnostics report the native handoff without including the session or errors", async () => {
+    for (const nativeFailure of [false, true]) {
+        const result = await run({ cookies: signedIn, diagnosticsEnabled: true, nativeFailure });
+        assert.equal(result.diagnostics.textContent,
+            "background-request-started → challenge-received → native-handoff-started → "
+            + (nativeFailure ? "native-handoff-failed" : "native-handoff-acknowledged"));
     }
 });

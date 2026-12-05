@@ -90,21 +90,12 @@ fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
         _ => {
             // The visionOS client hands out an HLS manifest that needs neither a
             // PO token nor JS challenge solving: fast, and works signed out.
-            // Signed in, the TV client plays as the account: no bot check, and
-            // the view reaches the account. Anonymous, it is one more fallback.
+            // Signed in, the TV client plays as the account (no bot check, and
+            // age-restricted videos play), but YouTube refuses its stream URLs
+            // for the first few seconds after handing them out, so it steps in
+            // only when visionOS fails. The view reaches the account either way.
+            // Anonymous, it is one more fallback further down.
             let signed_in = crate::api::auth::signed_in();
-            let mut tv_err = None;
-            if signed_in {
-                match tv(video_id) {
-                    Ok(info) => return Ok(info),
-                    Err(e) => {
-                        if crate::perf::on() {
-                            eprintln!("[streams] tv failed: {e}");
-                        }
-                        tv_err = Some(e);
-                    }
-                }
-            }
             let t = std::time::Instant::now();
             let vision = visionos(video_id);
             if crate::perf::on() {
@@ -113,13 +104,21 @@ fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
                     Err(e) => eprintln!("[streams] visionos failed in {:?}: {e}", t.elapsed()),
                 }
             }
-            let vision_err = match vision {
+            let mut vision_err = match vision {
                 Ok(info) => return Ok(info),
-                Err(e) => match tv_err {
-                    Some(t) => anyhow!("{t}\n{e}"),
-                    None => e,
-                },
+                Err(e) => e,
             };
+            if signed_in {
+                match tv(video_id) {
+                    Ok(info) => return Ok(info),
+                    Err(e) => {
+                        if crate::perf::on() {
+                            eprintln!("[streams] tv failed: {e}");
+                        }
+                        vision_err = anyhow!("{vision_err}\n{e}");
+                    }
+                }
+            }
             // videos made for kids (YouTube Kids) are refused to visionOS and
             // Android VR, but the iOS client serves the same kind of HLS manifest
             let vision_err = match ios(video_id) {

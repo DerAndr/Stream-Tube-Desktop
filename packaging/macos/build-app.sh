@@ -10,12 +10,21 @@ fi
 
 safari_prototype=${STREAMTUBE_SAFARI_PROTOTYPE:-0}
 safari_test_id=${STREAMTUBE_SAFARI_TEST_ID:-}
+safari_handoff_diagnostics=${STREAMTUBE_SAFARI_HANDOFF_DIAGNOSTICS:-0}
 if [[ -n $safari_test_id ]]; then
     if [[ ! $safari_test_id =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ ]]; then
         echo "STREAMTUBE_SAFARI_TEST_ID must be 1–32 lowercase ASCII letters, digits or hyphens, with a letter or digit at each end." >&2
         exit 2
     fi
     safari_prototype=1
+fi
+if [[ $safari_handoff_diagnostics != 0 && $safari_handoff_diagnostics != 1 ]]; then
+    echo "STREAMTUBE_SAFARI_HANDOFF_DIAGNOSTICS must be 0 or 1." >&2
+    exit 2
+fi
+if [[ $safari_handoff_diagnostics == 1 && $safari_prototype != 1 ]]; then
+    echo "Enable Safari packaging to build with Safari handoff diagnostics." >&2
+    exit 2
 fi
 
 app_name="Stream Tube"
@@ -98,7 +107,10 @@ EOF
 signing_identity=-
 if [[ $safari_prototype == 1 ]]; then
     signing_identity=${STREAMTUBE_SAFARI_SIGNING_IDENTITY:--}
-    bash packaging/macos/safari-history/embed-extension.sh "$app" "$signing_identity" "$bundle_id" "$safari_test_id"
+    if [[ $safari_handoff_diagnostics == 1 ]]; then
+        plutil -insert StreamTubeSafariHandoffDiagnostics -bool YES "$app/Contents/Info.plist"
+    fi
+    bash packaging/macos/safari-history/embed-extension.sh "$app" "$signing_identity" "$bundle_id" "$safari_test_id" "$safari_handoff_diagnostics"
 fi
 plutil -lint "$app/Contents/Info.plist" >&2
 codesign --force --sign "$signing_identity" "$app" >&2

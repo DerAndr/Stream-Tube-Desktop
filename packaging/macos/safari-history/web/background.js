@@ -5,15 +5,24 @@ browser.runtime.onMessage.addListener((message) => {
 
 function waitForStreamTube() {
     return new Promise((resolve) => {
-        const port = browser.runtime.connectNative("io.github.avaneesh-inamdar.StreamTube.SafariPrototype");
+        let port;
+        try {
+            port = browser.runtime.connectNative("io.github.avaneesh-inamdar.StreamTube.SafariPrototype");
+        } catch {
+            resolve({ step: "native-port-open-failed" });
+            return;
+        }
         let finished = false;
-        const timeout = setTimeout(() => finish(null), 6000);
+        let rejectedChallenge = false;
+        const timeout = setTimeout(() => finish(
+            rejectedChallenge ? "challenge-rejected" : "challenge-timed-out"
+        ), 6000);
 
-        function finish(request) {
+        function finish(step, request) {
             if (finished) return;
             finished = true;
             clearTimeout(timeout);
-            resolve(request);
+            resolve({ step, request });
             port.disconnect();
         }
 
@@ -22,10 +31,16 @@ function waitForStreamTube() {
             if (/^[1-9][0-9]{0,4}$/.test(payload?.port) && Number(payload.port) <= 65535
                     && /^[A-Za-z0-9_-]{43}$/.test(payload?.token)
                     && payload.purpose === "history-and-reactions") {
-                finish({ port: payload.port, token: payload.token, purpose: payload.purpose });
+                finish("challenge-received", { port: payload.port, token: payload.token, purpose: payload.purpose });
+            } else if (message?.name === "watch-history-request" || payload?.port != null) {
+                rejectedChallenge = true;
             }
         });
-        port.onDisconnect.addListener(() => finish(null));
-        port.postMessage({ type: "ready-for-watch-history" });
+        port.onDisconnect.addListener(() => finish("native-port-disconnected"));
+        try {
+            port.postMessage({ type: "ready-for-watch-history" });
+        } catch {
+            finish("native-port-post-failed");
+        }
     });
 }

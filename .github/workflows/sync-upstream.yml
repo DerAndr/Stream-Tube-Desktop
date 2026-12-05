@@ -49,10 +49,12 @@ jobs:
             exit 0
           fi
 
-          if git merge --no-commit --no-ff FETCH_HEAD; then
-            # GITHUB_TOKEN cannot push changes under .github/workflows/; keep our workflow directory as-is
-            git checkout HEAD -- .github/workflows
-            git clean -fd .github/workflows
+          git merge --no-commit --no-ff FETCH_HEAD || true
+          # GITHUB_TOKEN cannot push changes under .github/workflows/; always keep our workflow directory as-is (even on workflow conflicts)
+          git checkout HEAD -- .github/workflows
+          git clean -fd .github/workflows
+
+          if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
             git commit -m "chore(sync): merge upstream community/macos-apple-silicon ($upstream_sha)"
             git push origin macos-intel
             echo "should_build=true" >> "$GITHUB_OUTPUT"
