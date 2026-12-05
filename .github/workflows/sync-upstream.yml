@@ -59,12 +59,15 @@ jobs:
             git push origin macos-intel
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
+            conflicts=$(git diff --name-only --diff-filter=U | sed 's/^/- `/' | sed 's/$/`/')
             git merge --abort || true
-            existing=$(gh issue list --state open --search "Upstream merge conflict in:title" --json number -q '.[0].number' || true)
+            existing=$(gh api "repos/${{ github.repository }}/issues?state=open&per_page=30" --jq '[.[] | select(.title | contains("Upstream merge conflict"))][0].number // empty' || true)
             if [ -z "$existing" ]; then
-              gh issue create \
-                --title "Upstream merge conflict with community/macos-apple-silicon" \
-                --body "Automatic sync could not cleanly merge \`$upstream_sha\` from \`Avaneesh-Inamdar/Stream-Tube-Desktop:community/macos-apple-silicon\` into \`macos-intel\`. Resolve the conflict on \`macos-intel\` and push." || true
+              body=$(printf "Automatic sync could not cleanly merge \`%s\` from \`Avaneesh-Inamdar/Stream-Tube-Desktop:community/macos-apple-silicon\` into \`macos-intel\`.\n\nConflicting files:\n%s\n\nResolve the conflict on \`macos-intel\` and push." "$upstream_sha" "$conflicts")
+              gh api "repos/${{ github.repository }}/issues" \
+                -X POST \
+                -f title="Upstream merge conflict with community/macos-apple-silicon" \
+                -f body="$body" || true
             fi
             exit 1
           fi
